@@ -8,26 +8,67 @@ import fs from 'node:fs';
 
 const ZC = 'https://zcode.z.ai';
 const PORT = 12696;
-const FALLBACK_PLAN = process.env.ZCODE_PLAN || 'zcode-v3-start-plan-1109';
 
-// resolvePlan 动态拿当前活动套餐: 扫该账号的 marketing/touch banner(seq 0..5),
-// 取 claim_zcode_plan 的 plan_id; 扫不到回退 FALLBACK_PLAN
-async function resolvePlan(a) {
+// planCandidates: 用上游接口拿可领套餐, 不自己猜期数
+// 1) GET /api/v1/zcode-plan/billing/preview?app_version=<VER> -> data.plans[].planId (官方探测端点)
+// 2) 再扫 marketing/touch banner(seq 0..5) 的 buttons.args.plan_id
+// 3) 都空才按日期兜底(每天一期, 周末版带 -wk)
+// 4) ZCODE_PLAN 环境变量可强制指定, 排最前
+const APP_VERSION = process.env.ZCODE_APP_VERSION || '3.18.2';
+
+async function planCandidates(a) {
+  const out = [];
+  const push = (id) => { if (id && !out.includes(id)) out.push(id); };
+  const claimIds = [];
+
+  // 1) marketing/touch banner: action.type=claim_zcode_plan 的 args.plan_id 才是真实 id(带 wk)
   for (let seq = 0; seq <= 5; seq++) {
     try {
       const r = await fetch(`${ZC}/api/v1/marketing/touch?seq=${seq}`,
         { headers: { Authorization: 'Bearer ' + a.jwt, ...marketingHeaders(a.device) } });
-      const d = await r.text();
-      const m = d.match(/"plan_id"\s*:\s*"([^"]+)"/);
-      if (m) return m[1];
+      let j = null; try { j = JSON.parse(await r.text()); } catch { continue; }
+      const walk = (o) => {
+        if (!o || typeof o !== 'object') return;
+        if (Array.isArray(o)) { o.forEach(walk); return; }
+        const act = o.action;
+        if (act && act.type === 'claim_zcode_plan' && act.args && act.args.plan_id) claimIds.push(act.args.plan_id);
+        if (o.zcode_plan && o.zcode_plan.plan_id) claimIds.push(o.zcode_plan.plan_id);
+        for (const v of Object.values(o)) walk(v);
+      };
+      walk(j.data || j);
     } catch {}
   }
-  return FALLBACK_PLAN;
+  for (const id of claimIds) push(id);
+
+  // 2) 官方预检端点 preview (3.18.2 起要带 platform)
+  try {
+    const r = await fetch(`${ZC}/api/v1/zcode-plan/billing/preview?app_version=${APP_VERSION}&platform=win32-x64`, {
+      headers: { Authorization: 'Bearer ' + a.jwt, ...marketingHeaders(a.device), 'X-ZCode-App-Version': APP_VERSION },
+    });
+    const j = JSON.parse(await r.text());
+    for (const p of (j?.data?.plans || [])) push(p?.planId || p?.plan_id);
+  } catch {}
+
+  // 3) 兜底: 按北京时间日期推导, 周末版是 zcode-v3-start-plan-wk-MMDD
+  if (!out.length) {
+    const now = new Date(Date.now() + 8 * 3600e3);
+    for (let i = 0; i <= 2; i++) {
+      const d = new Date(now.getTime() - i * 86400e3);
+      const mmdd = String(d.getUTCMonth() + 1).padStart(2, '0') + String(d.getUTCDate()).padStart(2, '0');
+      push(`zcode-v3-start-plan-wk-${mmdd}`);
+      push(`zcode-v3-start-plan-${mmdd}`);
+    }
+  }
+  const forced = process.env.ZCODE_PLAN;
+  if (forced) { const i = out.indexOf(forced); if (i > 0) out.splice(i, 1); out.unshift(forced); }
+  return out;
 }
+
 const AUTH_PATH = '/root/.config/magpie/plugin-auth.json';
 
 function readAccounts() {
-  const raw = JSON.parse(fs.readFileSync(AUTH_PATH, 'utf8'));
+  let raw = {};
+  try { raw = JSON.parse(fs.readFileSync(AUTH_PATH, 'utf8')); } catch { return []; }
   const out = [];
   for (const [k, v] of Object.entries(raw)) {
     if (!k.startsWith('zcode')) continue;
@@ -43,11 +84,15 @@ function readAccounts() {
 }
 
 function marketingHeaders(device) {
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZCode/' + APP_VERSION + ' Chrome/130.0.6723.152 Electron/33.0.0 Safari/537.36';
   return {
-    'X-ZCode-App-Version': '3.17.2',
+    'X-ZCode-App-Version': APP_VERSION,
     'X-Platform': 'win32-x64',
     'X-Client-Language': 'zh-CN',
-    'User-Agent': 'ZCode/3.17.2',
+    'User-Agent': UA,
+    'Accept': 'application/json',
+    'Referer': 'https://zcode.z.ai/',
+    'Origin': 'https://zcode.z.ai',
     ...(device ? { 'X-Device-Mid': device } : {}),
   };
 }
@@ -148,7 +193,8 @@ const server = http.createServer(async (req, res) => {
     const accs = readAccounts();
     const acc = accs.find(a => a.id === (u.searchParams.get('acc') || '')) || accs[0];
     try {
-      const r = await fetch(`${ZC}/api/v1/client/configs`, { headers: marketingHeaders(acc?.device) });
+      const h = { ...marketingHeaders(acc?.device), ...(acc?.jwt ? { Authorization: 'Bearer ' + acc.jwt } : {}) };
+      const r = await fetch(`${ZC}/api/v1/client/configs`, { headers: h });
       const j = await r.json();
       const c = j?.data?.configs?.captcha;
       return json(c && typeof c === 'object'
@@ -162,12 +208,27 @@ const server = http.createServer(async (req, res) => {
       try {
         const { acc, plan_id, captchaVerifyParam } = JSON.parse(body||'{}');
         const accs = readAccounts();
+        if (!accs.length) return json({ ok: false, error: 'NO_ACCOUNT' });
+        if (acc && !accs.some(x => x.id === acc)) return json({ ok: false, error: 'ACC_NOT_FOUND', acc });
         const a = accs.find(x => x.id === acc) || accs[0];
         // plan_id 未显式指定时动态解析(套餐 ID 随活动期数变化, 写死会过期)
-        const pid = plan_id || await resolvePlan(a);
-        const out = await doClaim(a, pid, captchaVerifyParam);
-        if (!captchaVerifyParam && out.code === 3007) return json({ need_captcha: true, code: out.code, msg: 'captcha verify failed' });
-        return json({ ok: out.code === 0, code: out.code, http: out.http, raw: out.body });
+        // 带验证码时: 只发一次请求. 验证码是一次性的, 多试会把 token 烧在 1001 上.
+        let list;
+        if (plan_id) list = [plan_id];
+        else if (captchaVerifyParam) {
+          const all = await planCandidates(a);
+          list = [process.env.ZCODE_PLAN || all[0] || ''];
+        } else list = await planCandidates(a);
+        let out = null, pid = list[0] || '';
+        for (const cand of list) {
+          pid = cand;
+          out = await doClaim(a, pid, captchaVerifyParam);
+          if (captchaVerifyParam) break;      // 一次性 token: 不重试
+          if (out.code !== 1001) break;       // 1001 = 套餐不存在, 试下一期
+        }
+        if (!out) return json({ ok: false, error: 'NO_PLAN', pid });
+        if (!captchaVerifyParam && out.code === 3007) return json({ need_captcha: true, code: out.code, pid, msg: 'captcha verify failed' });
+        return json({ ok: out.code === 0, pid, code: out.code, http: out.http, raw: out.body });
       } catch (e) { return json({ ok: false, error: String(e) }); }
     });
     return;
@@ -175,3 +236,4 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(404); res.end('no');
 });
 server.listen(PORT, () => console.log('listening ' + PORT + ' on all interfaces'));
+
