@@ -14,7 +14,7 @@ const PORT = 12696;
 // 2) 再扫 marketing/touch banner(seq 0..5) 的 buttons.args.plan_id
 // 3) 都空才按日期兜底(每天一期, 周末版带 -wk)
 // 4) ZCODE_PLAN 环境变量可强制指定, 排最前
-const APP_VERSION = process.env.ZCODE_APP_VERSION || '3.18.2';
+const APP_VERSION = process.env.ZCODE_APP_VERSION || '4.0.0';
 
 async function planCandidates(a) {
   const out = [];
@@ -49,14 +49,20 @@ async function planCandidates(a) {
     for (const p of (j?.data?.plans || [])) push(p?.planId || p?.plan_id);
   } catch {}
 
-  // 3) 兜底: 按北京时间日期推导, 周末版是 zcode-v3-start-plan-wk-MMDD
+  // 3) 兜底: 无横幅/无预检时按北京时间日期+周几推导
+  //    Date.now()+8h 后配合 getUTC* 即为北京时间(中国无夏令时, 等价且不受服务器时区影响)
+  //    周末活动期(周五19:00~周一09:00)用 zcode-v3-start-plan-wk-MMDD, 其余用 zcode-v3-start-plan-MMDD
   if (!out.length) {
-    const now = new Date(Date.now() + 8 * 3600e3);
+    const nowMs = Date.now() + 8 * 3600e3;
     for (let i = 0; i <= 2; i++) {
-      const d = new Date(now.getTime() - i * 86400e3);
+      const d = new Date(nowMs - i * 86400e3);
       const mmdd = String(d.getUTCMonth() + 1).padStart(2, '0') + String(d.getUTCDate()).padStart(2, '0');
-      push(`zcode-v3-start-plan-wk-${mmdd}`);
-      push(`zcode-v3-start-plan-${mmdd}`);
+      const dow = d.getUTCDay();                        // 0=周日
+      const hour = d.getUTCHours();
+      // 每一天各自判断是否落在周末活动窗口内
+      const weekend = (dow === 5 && hour >= 19) || dow === 6 || dow === 0 || (dow === 1 && hour < 9);
+      if (weekend) { push(`zcode-v3-start-plan-wk-${mmdd}`); push(`zcode-v3-start-plan-${mmdd}`); }
+      else { push(`zcode-v3-start-plan-${mmdd}`); push(`zcode-v3-start-plan-wk-${mmdd}`); }
     }
   }
   const forced = process.env.ZCODE_PLAN;
